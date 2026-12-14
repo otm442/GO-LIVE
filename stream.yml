@@ -3,7 +3,6 @@ name: Offline Custom RTMP Playlist Stream
 on:
   workflow_dispatch:
   schedule:
-    # Auto-restarts every 6 hours (at 00:00, 06:00, 12:00, 18:00 UTC)
     - cron: '0 */6 * * *'
 
 jobs:
