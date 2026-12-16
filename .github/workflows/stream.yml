@@ -1,0 +1,77 @@
+name: 24/7 Dropbox to RTMP Stream
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Install FFmpeg, Curl, and Python
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg curl file python3
+
+      - name: Download Video from Dropbox and Stream
+        env:
+          VIDEO_URL: ${{ secrets.VIDEO_URL }}
+          RTMP_URL: ${{ secrets.RTMP_URL }}
+          STREAM_KEY: ${{ secrets.STREAM_KEY }}
+        run: |
+          set -e
+
+          CLEAN_URL=$(echo "$VIDEO_URL" | sed 's/dl=0/dl=1/g')
+          if [[ "$CLEAN_URL" == *"dropbox.com"* ]] && [[ "$CLEAN_URL" != *"dl=1"* ]]; then
+            if [[ "$CLEAN_URL" == *"?"* ]]; then
+              CLEAN_URL="${CLEAN_URL}&dl=1"
+            else
+              CLEAN_URL="${CLEAN_URL}?dl=1"
+            fi
+          fi
+
+          curl -L "$CLEAN_URL" -o download.bin
+          file download.bin
+
+          mkdir -p media/ready
+
+          # Extract Dropbox folder ZIP cleanly using Python (avoids Linux unzip root '/' error)
+          if file download.bin | grep -q "Zip archive"; then
+            echo "Dropbox folder ZIP detected! Extracting videos..."
+            python3 -c "
+import zipfile, os, shutil
+with zipfile.ZipFile('download.bin', 'r') as z:
+    z.extractall('extracted')
+"
+            rm -f download.bin
+
+            COUNT=1
+            while IFS= read -r VID; do
+              PADDED=$(printf "%05d" $COUNT)
+              mv "$VID" "media/${PADDED}.mp4"
+              COUNT=$((COUNT + 1))
+            done < <(find extracted -type f \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" \) | sort)
+            rm -rf extracted
+          else
+            mv download.bin "media/00001.mp4"
+          fi
+
+          ls -lh media/
+
+          # Standardize all videos to 720p 30fps for smooth RTMP streaming
+          for f in media/*.mp4; do
+            [ -e "$f" ] || continue
+            BASE=$(basename "$f")
+            ffmpeg -y -i "$f" -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30" \
+              -c:v libx264 -preset veryfast -b:v 2500k -pix_fmt yuv420p \
+              -c:a aac -b:a 128k -ar 44100 -ac 2 "media/ready/$BASE"
+          done
+
+          cd media/ready
+          for f in *.mp4; do echo "file '$f'" >> playlist.txt; done
+          cat playlist.txt
+
+          ffmpeg -re -stream_loop -1 -f concat -safe 0 -i playlist.txt \
+            -c copy -f flv "${RTMP_URL}/${STREAM_KEY}"
