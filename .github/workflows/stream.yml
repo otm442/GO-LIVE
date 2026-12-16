@@ -11,9 +11,9 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - name: Install FFmpeg, Curl, and Unzip
+      - name: Install FFmpeg, Curl, and Python
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg curl unzip file
+          sudo apt-get update && sudo apt-get install -y ffmpeg curl file python3
 
       - name: Download Video from Dropbox and Stream
         env:
@@ -37,23 +37,28 @@ jobs:
 
           mkdir -p media/ready
 
-          # If Dropbox sent a ZIP archive (shared folder), extract all videos inside
+          # Extract Dropbox folder ZIP cleanly using Python (avoids Linux unzip root '/' error)
           if file download.bin | grep -q "Zip archive"; then
             echo "Dropbox folder ZIP detected! Extracting videos..."
-            mkdir -p extracted
-            unzip -q download.bin -d extracted
+            python3 -c "
+import zipfile, os, shutil
+with zipfile.ZipFile('download.bin', 'r') as z:
+    z.extractall('extracted')
+"
             rm -f download.bin
 
             COUNT=1
-            find extracted -type f \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" \) | sort | while read -r VID; do
+            while IFS= read -r VID; do
               PADDED=$(printf "%05d" $COUNT)
               mv "$VID" "media/${PADDED}.mp4"
               COUNT=$((COUNT + 1))
-            done
+            done < <(find extracted -type f \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" \) | sort)
             rm -rf extracted
           else
             mv download.bin "media/00001.mp4"
           fi
+
+          ls -lh media/
 
           # Standardize all videos to 720p 30fps for smooth RTMP streaming
           for f in media/*.mp4; do
