@@ -26,15 +26,30 @@ jobs:
           sudo apt-get install -y ffmpeg curl unzip file
 
       - name: Download and Extract Dropbox Folder
+        env:
+          RAW_URL: ${{ secrets.VIDEO_URL }}
         run: |
+          if echo "$RAW_URL" | grep -q 'dl=0'; then
+            DOWNLOAD_URL=$(echo "$RAW_URL" | sed 's/dl=0/dl=1/')
+          elif echo "$RAW_URL" | grep -q 'dl='; then
+            DOWNLOAD_URL="$RAW_URL"
+          elif echo "$RAW_URL" | grep -q '?'; then
+            DOWNLOAD_URL="${RAW_URL}&dl=1"
+          else
+            DOWNLOAD_URL="${RAW_URL}?dl=1"
+          fi
+
           echo "Downloading folder ZIP from Dropbox..."
-          curl -L -A "Mozilla/5.0" -o videos.zip "${{ secrets.VIDEO_URL }}"
+          curl -fSL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+            -H "Accept: */*" \
+            -o videos.zip "$DOWNLOAD_URL"
+
           ls -lh videos.zip
           file videos.zip
 
           if ! file videos.zip | grep -qi "Zip archive"; then
-            echo "Error: Downloaded file is not a valid ZIP archive (Dropbox may have returned HTML)."
-            head -n 20 videos.zip || true
+            echo "Error: Dropbox returned HTML instead of a ZIP file."
+            echo "Tip: Verify the folder link works in an incognito browser and isn't restricted or too large for direct ZIP download."
             exit 1
           fi
 
