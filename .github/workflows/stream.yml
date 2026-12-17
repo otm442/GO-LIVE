@@ -1,10 +1,10 @@
-name: FFmpeg Dropbox to RTMP Stream
+name: FFmpeg Dropbox Folder to RTMP Stream
 
 on:
   workflow_dispatch:
     inputs:
-      loop_video:
-        description: 'Loop the video continuously?'
+      loop_playlist:
+        description: 'Loop the folder playlist continuously?'
         required: false
         default: 'true'
         type: choice
@@ -12,7 +12,7 @@ on:
           - 'true'
           - 'false'
   schedule:
-    # Runs daily at 18:00 UTC (6:00 PM GMT) — adjust hour/minute as needed
+    # Runs daily at 18:00 UTC (6:00 PM GMT) — remove or adjust as needed
     - cron: '0 18 * * *'
 
 jobs:
@@ -21,24 +21,43 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Install FFmpeg
+      - name: Install FFmpeg and Unzip
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg curl
+          sudo apt-get install -y ffmpeg curl unzip
 
-      - name: Download Video from Dropbox
+      - name: Download and Extract Dropbox Folder
         run: |
-          echo "Downloading video from Dropbox..."
-          curl -L -o input.mp4 "${{ secrets.VIDEO_URL }}"
-          ls -lh input.mp4
+          echo "Downloading folder ZIP from Dropbox..."
+          curl -L -o videos.zip "${{ secrets.VIDEO_URL }}"
+          mkdir -p videos
+          unzip -o videos.zip -d videos/
 
-      - name: Start RTMP Stream
+          echo "Files extracted:"
+          find videos -type f -iname "*.mp4" | sort
+
+      - name: Build Playlist and Start RTMP Stream
         env:
           DEST_URL: ${{ secrets.RTMP_URL }}
-          LOOP_INPUT: ${{ github.event.inputs.loop_video }}
+          LOOP_INPUT: ${{ github.event.inputs.loop_playlist }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          # Default to looping on scheduled runs; respect manual choice on workflow_dispatch
+          # Build playlist.txt with absolute paths for all MP4 files
+          find "$(pwd)/videos" -type f -iname "*.mp4" | sort | while read -r file; do
+            # Escape single quotes in filenames for FFmpeg concat format
+            escaped_file=$(printf "%s" "$file" | sed "s/'/'\\\\''/g")
+            echo "file '$escaped_file'" >> playlist.txt
+          done
+
+          if [ ! -s playlist.txt ]; then
+            echo "Error: No .mp4 files found in the Dropbox folder."
+            exit 1
+          fi
+
+          echo "Generated playlist:"
+          cat playlist.txt
+
+          # Default to looping on scheduled runs
           if [ "$EVENT_NAME" == "schedule" ]; then
             LOOP="true"
           else
@@ -46,17 +65,19 @@ jobs:
           fi
 
           if [ "$LOOP" == "true" ]; then
-            echo "Starting looped stream..."
-            ffmpeg -re -stream_loop -1 -i input.mp4 \
+            echo "Starting looped folder stream..."
+            ffmpeg -re -stream_loop -1 -f concat -safe 0 -i playlist.txt \
+              -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
               -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
-              -pix_fmt yuv420p -g 60 \
-              -c:a aac -b:a 128k -ar 44100 \
+              -g 60 -r 30 \
+              -c:a aac -b:a 128k -ar 44100 -ac 2 \
               -f flv "$DEST_URL"
           else
-            echo "Starting single-play stream..."
-            ffmpeg -re -i input.mp4 \
+            echo "Starting single-pass folder stream..."
+            ffmpeg -re -f concat -safe 0 -i playlist.txt \
+              -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
               -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
-              -pix_fmt yuv420p -g 60 \
-              -c:a aac -b:a 128k -ar 44100 \
+              -g 60 -r 30 \
+              -c:a aac -b:a 128k -ar 44100 -ac 2 \
               -f flv "$DEST_URL"
           fi
