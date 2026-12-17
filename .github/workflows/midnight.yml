@@ -8,8 +8,17 @@ on:
         required: false
         default: ''
         type: string
+      audio_mix:
+        description: 'How to handle audio: mix (original + midnight), video_only, or replace'
+        required: false
+        default: 'mix'
+        type: choice
+        options:
+          - 'mix'
+          - 'video_only'
+          - 'replace'
       audio_mode:
-        description: 'Built-in midnight sound (used if music_url is empty)'
+        description: 'Built-in midnight sound (used when music_url is empty and audio_mix is mix or replace)'
         required: false
         default: 'midnight_pad'
         type: choice
@@ -172,14 +181,15 @@ jobs:
         env:
           DEST_URL: ${{ secrets.RTMP_URL }}
           VIDEO_FILE: ${{ env.VIDEO_FILE }}
+          AUDIO_MIX: ${{ github.event.inputs.audio_mix }}
           AUDIO_MODE: ${{ github.event.inputs.audio_mode }}
           USE_CUSTOM_AUDIO: ${{ env.USE_CUSTOM_AUDIO }}
           SHOW_TEXT: ${{ github.event.inputs.show_text }}
           MOTIVATIONAL_TEXT: ${{ github.event.inputs.motivational_text }}
         run: |
+          MIX_MODE="${AUDIO_MIX:-mix}"
           BASE_VF="scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
 
-          # Default to showing the built-in quote on scheduled runs too
           if [ "${SHOW_TEXT:-true}" == "true" ]; then
             TEXT_CONTENT="${MOTIVATIONAL_TEXT:-Stay calm. Stay disciplined. Keep moving forward.}"
             printf "%s" "$TEXT_CONTENT" > quote.txt
@@ -189,17 +199,47 @@ jobs:
             VF_FILTER="$BASE_VF"
           fi
 
-          if [ "$USE_CUSTOM_AUDIO" == "true" ]; then
-            echo "Starting looped built-in video + custom midnight music + text..."
+          if [ "$MIX_MODE" == "video_only" ]; then
+            echo "Starting stream with video's original sound only..."
+            # Use anullsrc fallback only if the input video somehow has no audio stream
             ffmpeg -loglevel error \
               -re -stream_loop -1 -i "$VIDEO_FILE" \
-              -re -f concat -safe 0 -i audio_playlist.txt \
-              -map 0:v:0 -map 1:a:0 \
+              -f lavfi -i "anullsrc=r=44100:cl=stereo" \
+              -filter_complex "[0:a?]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[va];[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[na];[va][na]amix=inputs=2:duration=first:weights=1 0[aout]" \
+              -map 0:v:0 -map "[aout]" \
               -vf "$VF_FILTER" \
               -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
               -g 60 -r 30 \
               -c:a aac -b:a 160k -ar 44100 -ac 2 \
               -f flv "$DEST_URL"
+            exit 0
+          fi
+
+          if [ "$USE_CUSTOM_AUDIO" == "true" ]; then
+            if [ "$MIX_MODE" == "mix" ]; then
+              echo "Starting stream mixing original video audio + custom midnight music..."
+              ffmpeg -loglevel error \
+                -re -stream_loop -1 -i "$VIDEO_FILE" \
+                -re -f concat -safe 0 -i audio_playlist.txt \
+                -filter_complex "[0:a?]volume=0.85,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[va];[1:a]volume=0.55,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[ma];[va][ma]amix=inputs=2:duration=first:weights=1 0.8[aout]" \
+                -map 0:v:0 -map "[aout]" \
+                -vf "$VF_FILTER" \
+                -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+                -g 60 -r 30 \
+                -c:a aac -b:a 160k -ar 44100 -ac 2 \
+                -f flv "$DEST_URL"
+            else
+              echo "Starting stream replacing original video audio with custom midnight music..."
+              ffmpeg -loglevel error \
+                -re -stream_loop -1 -i "$VIDEO_FILE" \
+                -re -f concat -safe 0 -i audio_playlist.txt \
+                -map 0:v:0 -map 1:a:0 \
+                -vf "$VF_FILTER" \
+                -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+                -g 60 -r 30 \
+                -c:a aac -b:a 160k -ar 44100 -ac 2 \
+                -f flv "$DEST_URL"
+            fi
           else
             if [ "$AUDIO_MODE" == "rain_chimes" ]; then
               AUDIO_FILTER="anoisesrc=color=pink:amplitude=0.05,lowpass=f=1400,aecho=0.8:0.88:400:0.35,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
@@ -207,14 +247,28 @@ jobs:
               AUDIO_FILTER="sine=frequency=110:beep_factor=0,lowpass=f=420,volume=0.14[a1];sine=frequency=164.81:beep_factor=0,lowpass=f=420,volume=0.10[a2];[a1][a2]amix=inputs=2:normalize=0,aecho=0.7:0.75:600:0.3,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
             fi
 
-            echo "Starting looped built-in video + built-in '$AUDIO_MODE' audio + text..."
-            ffmpeg -loglevel error \
-              -re -stream_loop -1 -i "$VIDEO_FILE" \
-              -re -f lavfi -i "$AUDIO_FILTER" \
-              -map 0:v:0 -map 1:a:0 \
-              -vf "$VF_FILTER" \
-              -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
-              -g 60 -r 30 \
-              -c:a aac -b:a 160k -ar 44100 -ac 2 \
-              -f flv "$DEST_URL"
+            if [ "$MIX_MODE" == "mix" ]; then
+              echo "Starting stream mixing original video audio + built-in '$AUDIO_MODE' audio..."
+              ffmpeg -loglevel error \
+                -re -stream_loop -1 -i "$VIDEO_FILE" \
+                -re -f lavfi -i "$AUDIO_FILTER" \
+                -filter_complex "[0:a?]volume=0.85,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[va];[1:a]volume=0.55,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[ma];[va][ma]amix=inputs=2:duration=first:weights=1 0.8[aout]" \
+                -map 0:v:0 -map "[aout]" \
+                -vf "$VF_FILTER" \
+                -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+                -g 60 -r 30 \
+                -c:a aac -b:a 160k -ar 44100 -ac 2 \
+                -f flv "$DEST_URL"
+            else
+              echo "Starting stream replacing original video audio with built-in '$AUDIO_MODE' audio..."
+              ffmpeg -loglevel error \
+                -re -stream_loop -1 -i "$VIDEO_FILE" \
+                -re -f lavfi -i "$AUDIO_FILTER" \
+                -map 0:v:0 -map 1:a:0 \
+                -vf "$VF_FILTER" \
+                -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+                -g 60 -r 30 \
+                -c:a aac -b:a 160k -ar 44100 -ac 2 \
+                -f flv "$DEST_URL"
+            fi
           fi
