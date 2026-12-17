@@ -1,0 +1,62 @@
+name: FFmpeg Dropbox to RTMP Stream
+
+on:
+  workflow_dispatch:
+    inputs:
+      loop_video:
+        description: 'Loop the video continuously?'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+  schedule:
+    # Runs daily at 18:00 UTC (6:00 PM GMT) — adjust hour/minute as needed
+    - cron: '0 18 * * *'
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg curl
+
+      - name: Download Video from Dropbox
+        run: |
+          echo "Downloading video from Dropbox..."
+          curl -L -o input.mp4 "${{ secrets.VIDEO_URL }}"
+          ls -lh input.mp4
+
+      - name: Start RTMP Stream
+        env:
+          DEST_URL: ${{ secrets.RTMP_URL }}
+          LOOP_INPUT: ${{ github.event.inputs.loop_video }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Default to looping on scheduled runs; respect manual choice on workflow_dispatch
+          if [ "$EVENT_NAME" == "schedule" ]; then
+            LOOP="true"
+          else
+            LOOP="${LOOP_INPUT:-true}"
+          fi
+
+          if [ "$LOOP" == "true" ]; then
+            echo "Starting looped stream..."
+            ffmpeg -re -stream_loop -1 -i input.mp4 \
+              -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+              -pix_fmt yuv420p -g 60 \
+              -c:a aac -b:a 128k -ar 44100 \
+              -f flv "$DEST_URL"
+          else
+            echo "Starting single-play stream..."
+            ffmpeg -re -i input.mp4 \
+              -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+              -pix_fmt yuv420p -g 60 \
+              -c:a aac -b:a 128k -ar 44100 \
+              -f flv "$DEST_URL"
+          fi
