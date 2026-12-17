@@ -20,10 +20,10 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Install FFmpeg, Unzip, and File Tools
+      - name: Install FFmpeg and File Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg curl unzip file
+          sudo apt-get install -y ffmpeg curl file python3
 
       - name: Download and Extract Dropbox Folder
         env:
@@ -49,14 +49,46 @@ jobs:
 
           if ! file videos.zip | grep -qi "Zip archive"; then
             echo "Error: Dropbox returned HTML instead of a ZIP file."
-            echo "Tip: Verify the folder link works in an incognito browser and isn't restricted or too large for direct ZIP download."
             exit 1
           fi
 
           mkdir -p videos
-          unzip -o videos.zip -d videos/
-          rm -f videos.zip
+          python3 - <<'EOF'
+          import os
+          import zipfile
 
+          extracted_count = 0
+          skipped_count = 0
+
+          with zipfile.ZipFile("videos.zip", "r") as zf:
+              for info in zf.infolist():
+                  if info.is_dir():
+                      continue
+                  # Normalize and sanitize target path inside ./videos
+                  rel_name = info.filename.lstrip("/")
+                  target_path = os.path.normpath(os.path.join("videos", rel_name))
+                  if not target_path.startswith(os.path.abspath("videos") + os.sep) and not target_path.startswith("videos/"):
+                      skipped_count += 1
+                      continue
+                  os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                  try:
+                      with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+                          while True:
+                              chunk = src.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+                      extracted_count += 1
+                  except Exception as exc:
+                      print(f"Warning: skipped entry {info.filename!r}: {exc}")
+                      skipped_count += 1
+
+          print(f"Extracted {extracted_count} files (skipped {skipped_count}).")
+          if extracted_count == 0:
+              raise SystemExit("Error: No files could be extracted from videos.zip.")
+          EOF
+
+          rm -f videos.zip
           echo "Extracted video files:"
           find videos -type f \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" \) | sort
 
