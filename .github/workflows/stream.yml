@@ -12,7 +12,6 @@ on:
           - 'true'
           - 'false'
   schedule:
-    # Runs daily at 18:00 UTC (6:00 PM GMT) — remove or adjust as needed
     - cron: '0 18 * * *'
 
 jobs:
@@ -21,20 +20,30 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Install FFmpeg and Unzip
+      - name: Install FFmpeg, Unzip, and File Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg curl unzip
+          sudo apt-get install -y ffmpeg curl unzip file
 
       - name: Download and Extract Dropbox Folder
         run: |
           echo "Downloading folder ZIP from Dropbox..."
-          curl -L -o videos.zip "${{ secrets.VIDEO_URL }}"
+          curl -L -A "Mozilla/5.0" -o videos.zip "${{ secrets.VIDEO_URL }}"
+          ls -lh videos.zip
+          file videos.zip
+
+          if ! file videos.zip | grep -qi "Zip archive"; then
+            echo "Error: Downloaded file is not a valid ZIP archive (Dropbox may have returned HTML)."
+            head -n 20 videos.zip || true
+            exit 1
+          fi
+
           mkdir -p videos
           unzip -o videos.zip -d videos/
+          rm -f videos.zip
 
-          echo "Files extracted:"
-          find videos -type f -iname "*.mp4" | sort
+          echo "Extracted video files:"
+          find videos -type f \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" \) | sort
 
       - name: Build Playlist and Start RTMP Stream
         env:
@@ -42,22 +51,20 @@ jobs:
           LOOP_INPUT: ${{ github.event.inputs.loop_playlist }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          # Build playlist.txt with absolute paths for all MP4 files
-          find "$(pwd)/videos" -type f -iname "*.mp4" | sort | while read -r file; do
-            # Escape single quotes in filenames for FFmpeg concat format
+          rm -f playlist.txt
+          find "$(pwd)/videos" -type f \( -iname "*.mp4" -o -iname "*.mov" -o -iname "*.mkv" \) | sort | while read -r file; do
             escaped_file=$(printf "%s" "$file" | sed "s/'/'\\\\''/g")
             echo "file '$escaped_file'" >> playlist.txt
           done
 
           if [ ! -s playlist.txt ]; then
-            echo "Error: No .mp4 files found in the Dropbox folder."
+            echo "Error: No supported video files (.mp4, .mov, .mkv) found in the extracted folder."
             exit 1
           fi
 
-          echo "Generated playlist:"
+          echo "Playlist contents:"
           cat playlist.txt
 
-          # Default to looping on scheduled runs
           if [ "$EVENT_NAME" == "schedule" ]; then
             LOOP="true"
           else
@@ -66,7 +73,7 @@ jobs:
 
           if [ "$LOOP" == "true" ]; then
             echo "Starting looped folder stream..."
-            ffmpeg -re -stream_loop -1 -f concat -safe 0 -i playlist.txt \
+            ffmpeg -loglevel error -re -stream_loop -1 -f concat -safe 0 -i playlist.txt \
               -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
               -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
               -g 60 -r 30 \
@@ -74,7 +81,7 @@ jobs:
               -f flv "$DEST_URL"
           else
             echo "Starting single-pass folder stream..."
-            ffmpeg -re -f concat -safe 0 -i playlist.txt \
+            ffmpeg -loglevel error -re -f concat -safe 0 -i playlist.txt \
               -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
               -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
               -g 60 -r 30 \
