@@ -1,0 +1,153 @@
+name: FFmpeg Storm Visual + Built-In Midnight Audio
+
+on:
+  workflow_dispatch:
+    inputs:
+      visual_style:
+        description: 'Visual style (no video file needed)'
+        required: false
+        default: 'storm'
+        type: choice
+        options:
+          - 'storm'
+          - 'dark_midnight'
+      audio_mode:
+        description: 'Built-in midnight sound (used if music_url is empty)'
+        required: false
+        default: 'midnight_pad'
+        type: choice
+        options:
+          - 'midnight_pad'
+          - 'rain_chimes'
+      music_url:
+        description: 'Optional direct URL to song (.mp3/.wav/.m4a) or folder .zip'
+        required: false
+        default: ''
+        type: string
+      shuffle_music:
+        description: 'Shuffle uploaded tracks (when music_url is provided)?'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+  schedule:
+    - cron: '0 0 * * *'
+
+jobs:
+  midnight_stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Install FFmpeg and Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg curl unzip file python3
+
+      - name: Prepare Midnight Audio (Built-In Default or URL)
+        env:
+          MUSIC_SRC: ${{ github.event.inputs.music_url }}
+          AUDIO_MODE: ${{ github.event.inputs.audio_mode }}
+          SHUFFLE: ${{ github.event.inputs.shuffle_music }}
+        run: |
+          mkdir -p music
+          USE_CUSTOM_AUDIO="false"
+
+          if [ -n "$MUSIC_SRC" ]; then
+            if echo "$MUSIC_SRC" | grep -q 'dl=0'; then
+              M_URL=$(echo "$MUSIC_SRC" | sed 's/dl=0/dl=1/')
+            elif echo "$MUSIC_SRC" | grep -q 'dl='; then
+              M_URL="$MUSIC_SRC"
+            elif echo "$MUSIC_SRC" | grep -q '?'; then
+              M_URL="${MUSIC_SRC}&dl=1"
+            else
+              M_URL="${MUSIC_SRC}?dl=1"
+            fi
+
+            echo "Downloading custom midnight music..."
+            curl -fSL -A "Mozilla/5.0" -o music_asset "$M_URL"
+
+            if file music_asset | grep -qi "Zip archive"; then
+              python3 - <<'EOF'
+          import zipfile, os
+          with zipfile.ZipFile("music_asset", "r") as zf:
+              for info in zf.infolist():
+                  if not info.is_dir():
+                      rel = info.filename.lstrip("/")
+                      out = os.path.join("music", rel)
+                      os.makedirs(os.path.dirname(out), exist_ok=True)
+                      with zf.open(info, "r") as s, open(out, "wb") as d:
+                          d.write(s.read())
+          EOF
+              rm -f music_asset
+            else
+              mv music_asset music/midnight_track.mp3
+            fi
+
+            find music -type f \( -iname "*.mp3" -o -iname "*.wav" -o -iname "*.m4a" -o -iname "*.flac" -o -iname "*.ogg" \) | sort > tracks.list
+            if [ -s tracks.list ]; then
+              USE_CUSTOM_AUDIO="true"
+              if [ "$SHUFFLE" == "true" ]; then
+                sort -R tracks.list > ordered_tracks.list
+              else
+                cat tracks.list > ordered_tracks.list
+              fi
+
+              rm -f audio_playlist.txt
+              for _ in 1 2 3 4 5 6 7 8 9 10; do
+                while read -r track; do
+                  escaped=$(printf "%s" "$track" | sed "s/'/'\\\\''/g")
+                  echo "file '$(pwd)/$escaped'" >> audio_playlist.txt
+                done < ordered_tracks.list
+              done
+            else
+              echo "No audio files found in download; falling back to built-in '$AUDIO_MODE'."
+            fi
+          else
+            echo "No music_url provided; using built-in '$AUDIO_MODE' midnight audio."
+          fi
+
+          echo "USE_CUSTOM_AUDIO=$USE_CUSTOM_AUDIO" >> "$GITHUB_ENV"
+
+      - name: Start RTMP Stream
+        env:
+          DEST_URL: ${{ secrets.RTMP_URL }}
+          VISUAL_STYLE: ${{ github.event.inputs.visual_style }}
+          AUDIO_MODE: ${{ github.event.inputs.audio_mode }}
+          USE_CUSTOM_AUDIO: ${{ env.USE_CUSTOM_AUDIO }}
+        run: |
+          if [ "$VISUAL_STYLE" == "storm" ]; then
+            VIDEO_FILTER="nullsrc=size=1280x720:rate=30,geq=lum='clip(18+12*sin(Y/45+T*2)+if(gt(random(1),0.996),160,0),0,255)':cb=136:cr=132,boxblur=1:1,format=yuv420p"
+          else
+            VIDEO_FILTER="color=c=#070b14:s=1280x720:r=30,format=yuv420p"
+          fi
+
+          if [ "$USE_CUSTOM_AUDIO" == "true" ]; then
+            echo "Starting stream with '$VISUAL_STYLE' visual + custom music playlist..."
+            ffmpeg -loglevel error \
+              -re -f lavfi -i "$VIDEO_FILTER" \
+              -re -f concat -safe 0 -i audio_playlist.txt \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+              -g 60 -r 30 \
+              -c:a aac -b:a 160k -ar 44100 -ac 2 \
+              -f flv "$DEST_URL"
+          else
+            if [ "$AUDIO_MODE" == "rain_chimes" ]; then
+              AUDIO_FILTER="anoisesrc=color=pink:amplitude=0.05,lowpass=f=1400,aecho=0.8:0.88:400:0.35,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
+            else
+              AUDIO_FILTER="sine=frequency=110:beep_factor=0,lowpass=f=420,volume=0.14[a1];sine=frequency=164.81:beep_factor=0,lowpass=f=420,volume=0.10[a2];[a1][a2]amix=inputs=2:normalize=0,aecho=0.7:0.75:600:0.3,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
+            fi
+
+            echo "Starting stream with '$VISUAL_STYLE' visual + built-in '$AUDIO_MODE' audio..."
+            ffmpeg -loglevel error \
+              -re -f lavfi -i "$VIDEO_FILTER" \
+              -re -f lavfi -i "$AUDIO_FILTER" \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v libx264 -preset veryfast -b:v 2500k -maxrate 2500k -bufsize 5000k \
+              -g 60 -r 30 \
+              -c:a aac -b:a 160k -ar 44100 -ac 2 \
+              -f flv "$DEST_URL"
+          fi
